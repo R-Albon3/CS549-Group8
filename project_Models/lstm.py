@@ -3,122 +3,117 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from starter_code.load_data import load_split
+from starter_code.preprocess import (
+    fit_standardizer,
+    prepare_inputs,
+    prepare_supervised,
+    restore_predictions,
+    standardize,
+    unstandardize,
+)
 from starter_code.evaluate_validation import evaluate_predictions
 from starter_code.create_submission import build_submission
 
-#Define LSTM model
+
 class LSTMModel(nn.Module):
-    #Initialize LSTM and output layers
     def __init__(self):
-        super(LSTMModel, self).__init__()
+        super().__init__()
         self.lstm = nn.LSTM(input_size=1, hidden_size=64, batch_first=True)
         self.output_layer = nn.Linear(64, 12)
-    #Perform forward propagation and generate predictions
+
     def forward(self, X):
         output, _ = self.lstm(X)
-        output = self.output_layer(output[:, -1, :])
-
-        return output
+        return self.output_layer(output[:, -1, :])
 
 
-#Prepare data for LSTM
 def prepare_data(X, Y, valid_mask):
-    #Transpose and reshape to match LSTM dimensions
-    X = np.reshape(np.transpose(X, (0, 2, 1)), (-1, 12, 1))
-    Y = np.reshape(np.transpose(Y, (0, 2, 1)), (-1, 12))
-
-    #Reshape valid_mask to fit new format -> apply to X & Y
-    valid_mask = np.reshape(valid_mask, -1)
-    X = X[valid_mask]
-    Y = Y[valid_mask]
-
-    return X, Y
+    inputs, targets = prepare_supervised(X, Y, valid_mask)
+    # fit scaling on training inputs only
+    mean, std = fit_standardizer(inputs)
+    inputs = standardize(inputs, mean, std).astype(np.float32, copy=False)
+    targets = standardize(targets, mean, std).astype(np.float32, copy=False)
+    return inputs[..., np.newaxis], targets, mean, std
 
 
-#Train LSTM model
-def train_model(X_train, Y_train, valid_mask):
-    X, Y = prepare_data(X_train, Y_train, valid_mask)
+def train_model(X_train, Y_train, valid_mask, epochs=5, batch_size=1024, seed=1):
+    torch.manual_seed(seed)
+    X, Y, mean, std = prepare_data(X_train, Y_train, valid_mask)
 
-    #Convert Numpy arrays to PyTorch tensors
-    X = torch.from_numpy(X)
-    Y = torch.from_numpy(Y)
+    # keep the full dataset on cpu
+    X_tensor = torch.from_numpy(X)
+    Y_tensor = torch.from_numpy(Y)
 
-    #Initialize model -> loss function -> optimizer
-    model = LSTMModel()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = LSTMModel().to(device)
     loss_function = nn.L1Loss()
     optimizer_adam = torch.optim.Adam(model.parameters())
-    #Set batch size
-    batch_size = 1024
+    generator = torch.Generator().manual_seed(seed)
 
-    for epoch in range(5):
-        running_loss = 0
+    model.train()
+    num_rows = len(X_tensor)
 
-        #Iterate through training data using batch_size
-        for i in range(0, len(X), batch_size):
-            X_batch = X[i:i + batch_size]
-            Y_batch = Y[i:i + batch_size]
+    for epoch in range(epochs):
+        running_loss = 0.0
+        # shuffle windows and keep readings in order
+        perm = torch.randperm(num_rows, generator=generator)
 
-            #Generate predictions -> calculate loss
+        for i in range(0, num_rows, batch_size):
+            idx = perm[i:i + batch_size]
+            X_batch = X_tensor[idx].to(device)
+            Y_batch = Y_tensor[idx].to(device)
+
             predictions = model(X_batch)
             loss = loss_function(predictions, Y_batch)
 
-            #Reset gradients -> backpropagate -> update parameters
             optimizer_adam.zero_grad()
             loss.backward()
             optimizer_adam.step()
 
-            running_loss += loss.item() * len(X_batch)
+            running_loss += loss.item() * len(idx)
 
-        print(f"Epoch {epoch+1}: Loss: {running_loss / len(X):>7f}")
+        avg_scaled_loss = running_loss / num_rows
+        avg_mph_mae = avg_scaled_loss * std
+        print(f"Epoch {epoch + 1}: Loss (scaled): {avg_scaled_loss:>7f} | MAE (mph): {avg_mph_mae:>7.4f}")
 
-    return model
+    return model, mean, std
 
 
-#Generate predictions using the trained LSTM model
-def predict_model(model, X, valid_mask):
-    #Get dataset dimensions
-    num_samples, _, num_sensors = np.shape(X)
+def predict_model(model, X, valid_mask, mean, std, batch_size=2048):
+    if not valid_mask.any():
+        return np.zeros((X.shape[0], 12, X.shape[2]), dtype=np.float64)
 
-    #Transpose and reshape to combine samples and sensors
-    X = np.reshape(np.transpose(X, (0, 2, 1)), (-1, 12, 1))
-    valid_mask = np.reshape(valid_mask, -1)
-
-    #Initialize predictions array with 0s
-    predictions = np.zeros((len(X), 12))
-
-    #Filter valid samples and convert to PyTorch tensors -> switch model to evaluation mode
-    X = torch.from_numpy(X[valid_mask])
+    inputs = prepare_inputs(X, valid_mask)
+    inputs = standardize(inputs, mean, std).astype(np.float32, copy=False)
+    device = next(model.parameters()).device
     model.eval()
 
-    #Generate predictions for valid observations -> store in corresponding positions
+    preds_list = []
     with torch.no_grad():
-        valid_predictions = model(X)
-        predictions[valid_mask] = valid_predictions
+        for i in range(0, len(inputs), batch_size):
+            X_batch = torch.from_numpy(inputs[i:i + batch_size, :, np.newaxis]).to(device)
+            preds_list.append(model(X_batch).cpu().numpy())
 
-    #Reshape and transpose predictions to original dimensions
-    predictions = np.reshape(predictions, (num_samples, num_sensors, 12))
-    predictions = np.transpose(predictions, (0, 2, 1))
-
-    return predictions
+    valid_predictions = unstandardize(np.concatenate(preds_list, axis=0), mean, std)
+    return restore_predictions(valid_predictions, valid_mask)
 
 
-#Tweaked main function from baseline example
 def main() -> None:
     print("LSTM\n")
 
     train = load_split("train")
-    model = train_model(train["X"], train["Y"], train["valid_mask"])
+    model, mean, std = train_model(train["X"], train["Y"], train["valid_mask"])
     print("LSTM model training complete.")
 
     val = load_split("validation")
-    val_pred = predict_model(model, val["X"], val["valid_mask"])
+    val_pred = predict_model(model, val["X"], val["valid_mask"], mean, std)
     print("\nValidation performance:")
     evaluate_predictions(val_pred)
 
     test = load_split("test_features")
-    test_pred = predict_model(model, test["X"], test["valid_mask"])
+    test_pred = predict_model(model, test["X"], test["valid_mask"], mean, std)
     build_submission(test_pred, out_path="lstm_submission.csv")
 
 

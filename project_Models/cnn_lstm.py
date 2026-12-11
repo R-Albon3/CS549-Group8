@@ -21,14 +21,29 @@ from starter_code.create_submission import build_submission
 class CNNLSTMModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.cnn = nn.Conv1d(in_channels=1, out_channels=128, kernel_size=3, padding=1)
-        self.relu = nn.ReLU()
-        self.lstm = nn.LSTM(input_size=128, hidden_size=64, batch_first=True)
-        self.output_layer = nn.Linear(64, 12)
+        self.cnn = nn.Sequential(
+            nn.Conv1d(in_channels=1, out_channels=64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(in_channels=64, out_channels=128, kernel_size=3, padding=1),
+            nn.ReLU(),
+        )
+        self.lstm = nn.LSTM(
+            input_size=128,
+            hidden_size=96,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.1,
+        )
+        self.output_layer = nn.Sequential(
+            nn.Linear(96, 96),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(96, 12),
+        )
 
     def forward(self, X):
         X = X.transpose(1, 2)
-        X = self.relu(self.cnn(X))
+        X = self.cnn(X)
         X = X.transpose(1, 2)
 
         output, _ = self.lstm(X)
@@ -44,7 +59,7 @@ def prepare_data(X, Y, valid_mask):
     return inputs[..., np.newaxis], targets, mean, std
 
 
-def train_model(X_train, Y_train, valid_mask, epochs=20, batch_size=4096, seed=1):
+def train_model(X_train, Y_train, valid_mask, epochs=5, batch_size=2048, seed=1):
     torch.manual_seed(seed)
     X, Y, mean, std = prepare_data(X_train, Y_train, valid_mask)
 
@@ -55,7 +70,7 @@ def train_model(X_train, Y_train, valid_mask, epochs=20, batch_size=4096, seed=1
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = CNNLSTMModel().to(device)
     loss_function = nn.L1Loss()
-    optimizer_adam = torch.optim.Adam(model.parameters())
+    optimizer_adam = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-5)
     generator = torch.Generator().manual_seed(seed)
 
     model.train()

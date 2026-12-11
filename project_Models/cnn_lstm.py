@@ -59,7 +59,7 @@ def prepare_data(X, Y, valid_mask):
     return inputs[..., np.newaxis], targets, mean, std
 
 
-def train_model(X_train, Y_train, valid_mask, epochs=5, batch_size=2048, seed=1):
+def train_model(X_train, Y_train, valid_mask, epochs=3, batch_size=32768, seed=1):
     torch.manual_seed(seed)
     X, Y, mean, std = prepare_data(X_train, Y_train, valid_mask)
 

@@ -47,16 +47,30 @@ from plot_validation import save_validation_score
 class CNNLSTMModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.cnn = nn.Conv1d(in_channels=1, out_channels=128, kernel_size=3, padding=1)
-        self.relu = nn.ReLU()
-        self.lstm = nn.LSTM(input_size=128, hidden_size=64, batch_first=True)
-        self.output_layer = nn.Linear(64, 12)
+        self.cnn = nn.Sequential(
+            nn.Conv1d(in_channels=1, out_channels=64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv1d(in_channels=64, out_channels=128, kernel_size=3, padding=1),
+            nn.ReLU(),
+        )
+        self.lstm = nn.LSTM(
+            input_size=128,
+            hidden_size=96,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.1,
+        )
+        self.output_layer = nn.Sequential(
+            nn.Linear(96, 96),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(96, 12),
+        )
 
     def forward(self, X):
         # the convolution expects channels before time steps
         X = X.transpose(1, 2)
-        X = self.relu(self.cnn(X))
-        # put time steps before features for the lstm
+        X = self.cnn(X)
         X = X.transpose(1, 2)
 
         output, _ = self.lstm(X)
@@ -75,7 +89,7 @@ def prepare_data(X, Y, valid_mask):
     return inputs[..., np.newaxis], targets, mean, std
 
 
-def train_model(X_train, Y_train, valid_mask, epochs=20, batch_size=4096, seed=1):
+def train_model(X_train, Y_train, valid_mask, epochs=3, batch_size=32768, seed=1):
     torch.manual_seed(seed)
     X, Y, mean, std = prepare_data(X_train, Y_train, valid_mask)
 
@@ -87,7 +101,7 @@ def train_model(X_train, Y_train, valid_mask, epochs=20, batch_size=4096, seed=1
     model = CNNLSTMModel().to(device)
     # minimize mean absolute error on the scaled speeds
     loss_function = nn.L1Loss()
-    optimizer_adam = torch.optim.Adam(model.parameters())
+    optimizer_adam = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-5)
     generator = torch.Generator().manual_seed(seed)
 
     model.train()
